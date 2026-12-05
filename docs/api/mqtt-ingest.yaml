@@ -1,0 +1,188 @@
+openapi: 3.1.0
+info:
+  title: DWMS MQTT Bridge (Feature 22 - MQTT ingestion)
+  version: 0.1.0
+  description: |
+    The `mqtt`-bridge service subscribes to the Mosquitto broker, validates the
+    telemetry published by smart bins, and writes the bin state to the PostGIS
+    schema delivered by Feature 21.
+
+    This service has **two interfaces**:
+
+    1. **HTTP** (documented in `paths` below): health and metrics endpoints,
+       needed by the container healthcheck and the observability stack.
+    2. **MQTT** (documented in `x-mqtt` below and in `components/schemas`):
+       the bin telemetry contract. OpenAPI cannot describe MQTT natively, so
+       the contract is written as a vendor extension plus reusable schemas.
+
+    Deployment: DS `mqtt-bridge`, multi-replica, stateless.
+    Depends on: Feature 21 (PostGIS schema and seeding).
+
+x-mqtt:
+  broker: mosquitto
+  subscription:
+    topic: dwms/v1/bins/+/telemetry
+    shared_subscription: $share/mqtt-bridge/dwms/v1/bins/+/telemetry
+    note: >
+      A shared subscription lets the replicas split the messages between them,
+      so that a message is normally processed by one replica only.
+  topics:
+    - name: dwms/v1/bins/{bin_id}/telemetry
+      direction: bin -> bridge
+      qos: 1
+      retain: false
+      payload: "#/components/schemas/TelemetryMessage"
+      description: Periodic measurement published by a bin.
+  delivery_semantics:
+    qos: 1
+    guarantee: at-least-once
+    deduplication: >
+      QoS 1 can deliver a message more than once. The bridge deduplicates on
+      `message_id`; a duplicate is acknowledged and ignored (no second write).
+  invalid_messages: >
+    A message that fails validation is rejected, counted in the
+    `mqtt_bridge_messages_rejected_total` metric, and logged with its reason.
+    It is never written to the database.
+
+servers:
+  - url: http://localhost:8090
+    description: Local (docker compose)
+
+tags:
+  - name: Operations
+    description: Healthcheck and metrics
+
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      summary: Liveness and readiness
+      description: >
+        Used by the container healthcheck. Returns 200 when the service is
+        connected to the broker and to the database, 503 otherwise.
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+        "503":
+          description: Broker or database unreachable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Prometheus metrics
+      description: >
+        Exposes Prometheus metrics, including `mqtt_bridge_messages_received_total`,
+        `mqtt_bridge_messages_rejected_total`, `mqtt_bridge_messages_duplicate_total`
+        and `mqtt_bridge_db_write_seconds`.
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Metrics in Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  schemas:
+    TelemetryMessage:
+      type: object
+      description: Payload published by a bin on `dwms/v1/bins/{bin_id}/telemetry`.
+      required: [message_id, bin_id, fill_level_percent, measured_at]
+      properties:
+        message_id:
+          type: string
+          format: uuid
+          description: Unique id of the message, used for deduplication.
+        bin_id:
+          type: string
+          description: Identifier of the bin. Must match the `{bin_id}` segment of the topic.
+          examples: ["bin-0042"]
+        fill_level_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: How full the bin is.
+        measured_at:
+          type: string
+          format: date-time
+          description: Time of the measurement on the bin (UTC, RFC 3339).
+        battery_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Battery level of the bin device (optional).
+        location:
+          $ref: "#/components/schemas/Location"
+      additionalProperties: false
+      examples:
+        - message_id: 3f0c2a84-9d1e-4b57-8e61-1f6a2c9b7d10
+          bin_id: bin-0042
+          fill_level_percent: 87.5
+          measured_at: "2026-12-05T08:30:00Z"
+          battery_percent: 64
+          location:
+            latitude: 3.848
+            longitude: 11.502
+
+    Location:
+      type: object
+      description: Position of the bin (WGS 84), optional if the bin is already registered.
+      required: [latitude, longitude]
+      properties:
+        latitude:
+          type: number
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          minimum: -180
+          maximum: 180
+
+    HealthStatus:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, down]
+        checks:
+          type: object
+          required: [broker, database]
+          properties:
+            broker:
+              type: string
+              enum: [up, down]
+            database:
+              type: string
+              enum: [up, down]
+        replica:
+          type: string
+          description: Name of the replica that answered.
+
+    ErrorEnvelope:
+      type: object
+      description: >
+        Common error format. Placeholder: align it with the gateway's error
+        envelope once the cohort has settled it (see Questions in the claim).
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              examples: ["INVALID_PAYLOAD"]
+            message:
+              type: string
+            request_id:
+              type: string
